@@ -37,6 +37,10 @@ The backend repository requires:
 - Repository variable `GITOPS_APP_ID`.
 - Repository Secret `GITOPS_APP_PRIVATE_KEY`.
 
+These are the AWS digest-proposal settings. The local lab promotion reads the
+same private key from the `gitops-promotion` environment instead; see "Local lab
+delivery" below.
+
 The GitHub App must be installed only on the GitOps repository with
 Contents and Pull requests write permissions. Installation tokens are
 temporary and revoked when the job finishes. Never print or commit keys
@@ -69,43 +73,73 @@ GitOps PR procedure documented in the GitOps chart README.
 
 ## Local lab delivery (docker-desktop amd64)
 
-The Docker Desktop laboratory runs its own manual workflows and never uses
-AWS credentials. Its self-hosted runner is registered with the labels
-`self-hosted`, `linux` and `local-delivery` on the same machine as Docker
-Desktop and Floci. Floci ECR at `http://localhost:4566` stays the registry of
-record, and its immutable repositories are `deal-engine/backend` and
-`deal-engine/frontend`.
+The Docker Desktop laboratory delivers and promotes without AWS credentials and
+without any self-hosted runner: the lab build, smoke test, Floci push and node
+side-load run as the versioned script `scripts/local-lab/deliver.sh` on this
+machine, and GitHub only runs the promotion workflow, hosted by GitHub. Floci
+ECR at `http://localhost:4566` stays the registry of record, and its immutable
+repository is `deal-engine/backend` at registry host
+`000000000000.dkr.ecr.us-east-2.localhost:4566`.
 
-`Local backend amd64 delivery` (`local-delivery-amd64.yml`, dispatched on
-`dev`) builds with `--platform linux/amd64`, runs the Go tests and a smoke
-test against PostgreSQL, pushes the image to Floci, side-loads it into every
-node of the `docker-desktop` context and verifies its presence in each node.
-The input `registry` defaults to
-`000000000000.dkr.ecr.us-east-2.localhost:4566` and `kube-context` to
-`docker-desktop`.
+Run the delivery from this repository while Docker Desktop (Kubernetes enabled)
+and Floci are up:
 
-The published tag is `<run_id>-<run_attempt>`, not a digest: side-loading an
-image into the kind nodes rewrites its manifest digest, so a digest cannot
-identify the image the cluster runs. The charts pin `imagePullPolicy: Never`,
-which means a node that misses the side-load fails with `ErrImageNeverPull`
-instead of pulling from Floci. `scripts/local-lab/load-image.sh` in the GitOps
-repository performs the same side-load by hand.
+    scripts/local-lab/deliver.sh            # tag <UTC yyyymmddHHMMSS>-1
+    scripts/local-lab/deliver.sh --attempt 2
 
-`Propose local GitOps promotion` (`promote-local.yml`) accepts that tag,
-validated against `^[0-9]+-[0-9]+$`, and edits only `image.tag` in
+It refuses to start unless `docker`, `kubectl`, `aws`, `go` and `curl` are on
+PATH, `AWS_PROFILE` is unset, the kube context is exactly `docker-desktop`, the
+repository is `IMMUTABLE`, and the tag it computed does not exist yet. It uses
+the Floci emulator credentials (`test`/`test`) and never real AWS credentials.
+It then runs `go test -count=1 ./...`, starts an ephemeral PostgreSQL 18
+container, applies `001_tickets.sql` and `002_admin.sql`, builds the image with
+`--platform linux/amd64`, smoke tests `/readyz` and `/healthz`, pushes the tag,
+and side-loads it into every node of `docker-desktop`, verifying the image in
+each node. Only the `docker-desktop` context is accepted: `kind-*` and `k3d-*`
+contexts are rejected, and node access is checked before the push, so a
+delivery that cannot reach a node never leaves an image in the registry. A
+cleanup trap removes the containers, the network and the temporary directory
+even when a step fails.
+
+The published tag is `<UTC yyyymmddHHMMSS>-<n>`, matched by
+`^[1-9][0-9]*-[1-9][0-9]*$`, not a digest: side-loading an image into the kind
+nodes rewrites its manifest digest, so a digest cannot identify the image the
+cluster runs. The charts pin `imagePullPolicy: Never`, which means a node that
+misses the side-load fails with `ErrImageNeverPull` instead of pulling from
+Floci. The script refuses to overwrite an existing tag, so delivery is
+append-only and immutable by convention as well as by repository policy.
+`scripts/local-lab/load-image.sh` in the GitOps repository performs the same
+side-load by hand.
+
+Promotion stays on GitHub. `Propose local GitOps promotion`
+(`promote-local.yml`, GitHub-hosted `ubuntu-24.04`) accepts that tag, validated
+against `^[1-9][0-9]*-[1-9][0-9]*$`, and edits only `image.tag` in
 `environments/local/<env>/backend-values.yaml`. It keeps the repository
 assertion, the "only that file changed" assertion and the GitHub App token
 flow. Promote the same tag `dev` → `staging` → `prod`; never rebuild or retag
-for a later environment.
+for a later environment. Dispatch it with the tag the script printed:
 
-The separate ARM64 artifact path (`local-delivery.yml` calling
-`publish-floci.yml`) is unchanged and still publishes and selects a manifest
-digest.
+    gh workflow run promote-local.yml \
+      --repo AncientGear/deal-engine-tickets-be --ref dev \
+      -f environment=dev -f image-tag=<tag>
 
-The laboratory workflows need these GitHub settings: repository variables
-`GITOPS_APP_ID`, and for the ARM64 path `FLOCI_ENDPOINT_URL`, `FLOCI_REGISTRY`,
-`FLOCI_REPOSITORY`, `FLOCI_REGION`; repository secrets `GITOPS_APP_PRIVATE_KEY`,
-and for the ARM64 path `FLOCI_ACCESS_KEY_ID`, `FLOCI_SECRET_ACCESS_KEY`.
+`GITOPS_APP_PRIVATE_KEY` must be an **environment** secret of the
+`gitops-promotion` environment, not a repository secret, and that environment
+must allow deployments only from `dev`. A repository secret is readable by any
+workflow dispatched from any branch, including a branch that edits
+`promote-local.yml`; an environment secret with a deployment branch policy is
+released only for an allowed ref, so a feature branch cannot mint the App
+token. The job's `if: github.ref == ...default_branch` guard is defense in
+depth only, because the branch that edits the workflow also edits the guard.
+`GITOPS_APP_ID` stays a repository variable.
+
+The former self-hosted local workflows (`local-delivery-amd64.yml`,
+`local-delivery.yml` and `publish-floci.yml`, the digest-based ARM64 path) were
+removed: a self-hosted runner on a public repository is reachable from
+branch-dispatched workflows, and the lab is single-developer by nature. The AWS
+workflows (`ci.yml`, `publish-ecr.yml`, `gitops-access-check.yml`) are unchanged
+and keep the digest proposal flow, including the repository secret
+`GITOPS_APP_PRIVATE_KEY` they use.
 
 ## Local GitOps tooling checks
 
@@ -116,7 +150,9 @@ Requires Python 3 and PyYAML 6.0.3. Run from this repository:
     python3 scripts/tests/test_propose_dev.py -v
     python3 .github/workflows/local-floci-tests.py -v
 
-These tests do not access AWS or GitHub and do not modify live GitOps files.
-They also assert that the local lab stays inside the local workflows: the AWS
-workflows never reference Floci, the `docker-desktop` context or the
-`local-delivery` runner label.
+These tests do not access AWS, GitHub, Docker or Kubernetes and do not modify
+live GitOps files. `local-floci-tests.py` also drives
+`scripts/local-lab/deliver.sh` against stub `docker`, `kubectl`, `aws`, `go`
+and `curl` binaries, and asserts that no workflow requests a self-hosted
+runner and that the AWS workflows stay byte-identical to `dev` (pinned
+SHA-256, never referencing Floci, `docker-desktop` or `ctr --namespace`).

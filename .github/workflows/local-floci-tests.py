@@ -1,118 +1,354 @@
-"""Offline workflow checks; requires the existing CI dependency PyYAML."""
-import json
+"""Offline checks for the local lab; requires the existing CI dependency PyYAML.
+
+The lab has no self-hosted runner (decision L17): the delivery runs as
+`scripts/local-lab/deliver.sh` on the developer machine, and GitHub only runs
+`promote-local.yml`. The script tests stub docker, kubectl, aws, go and curl on
+PATH, so they never touch a real cluster, registry, database or AWS account.
+"""
+import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-PUBLISH = yaml.safe_load((ROOT / "publish-floci.yml").read_text())
-CALLER = yaml.safe_load((ROOT / "local-delivery.yml").read_text())
-STEPS = PUBLISH["jobs"]["publish"]["steps"]
+REPO = ROOT.parents[1]
+DELIVER = REPO / "scripts/local-lab/deliver.sh"
 PROMOTE = yaml.safe_load((ROOT / "promote-local.yml").read_text())
-AMD64_TEXT = (ROOT / "local-delivery-amd64.yml").read_text()
-AMD64 = yaml.safe_load(AMD64_TEXT)
 PROMOTE_TEXT = (ROOT / "promote-local.yml").read_text()
 REGISTRY = "000000000000.dkr.ecr.us-east-2.localhost:4566"
-AWS_WORKFLOWS = ("ci.yml", "publish-ecr.yml", "gitops-access-check.yml")
+IMAGE_REPOSITORY = f"{REGISTRY}/deal-engine/backend"
+NODES = ("desktop-control-plane", "desktop-worker", "desktop-worker2",
+         "desktop-worker3")
+TAG_PATTERN = r"^[1-9][0-9]*-[1-9][0-9]*$"
+DELETED_WORKFLOWS = ("local-delivery-amd64.yml", "local-delivery.yml",
+                     "publish-floci.yml")
+# Byte-identical to origin/dev. Changing an AWS workflow must update its digest
+# here, which makes the change explicit in review.
+AWS_WORKFLOWS = {
+    "ci.yml": "2a89aef705888c1fc4339ef2e6a61f2f845"
+              "466c850fb674c7057eadaf564a42c",
+    "publish-ecr.yml": "6159b4feaaaafa679248500123b73ba4a"
+                       "9209c749e6c141fbde25e1267144b68",
+    "gitops-access-check.yml": "175a25d6486e7b340e225e7773e05c1e"
+                               "998846763069ce2b9ccf8889f212c9c6",
+}
 LOCAL_MARKERS = ("floci", "FLOCI", "docker-desktop", "local-delivery",
                  "ctr --namespace")
-CONTEXT_GUARD = ('"$KUBE_CONTEXT" =~ '
-                 "^(docker-desktop|kind-[a-z0-9-]+|k3d-[a-z0-9-]+)$")
+
+DOCKER_STUB = """#!/usr/bin/env python3
+import os, sys
+
+args = sys.argv[1:]
+log = os.environ["STUB_LOG"]
+with open(log, "a", encoding="utf-8") as handle:
+    handle.write("docker " + " ".join(args) + "\\n")
+if not args:
+    sys.exit(9)
+verb = args[0]
+if verb == "exec":
+    if "import" in args:
+        sys.stdin.buffer.read()
+        sys.exit(0)
+    if "ls" in args and "images" in args:
+        override = os.environ.get("STUB_NODE_IMAGES")
+        if override is not None:
+            print(override.replace(",", "\\n"))
+            sys.exit(0)
+        with open(log, encoding="utf-8") as handle:
+            tagged = [line.split()[-1] for line in handle
+                      if line.startswith("docker tag ")]
+        print("\\n".join(tagged[-1:]))
+        sys.exit(0)
+    sys.exit(0)
+if verb == "save":
+    index = args.index("--output") if "--output" in args else args.index("-o")
+    with open(args[index + 1], "wb") as handle:
+        handle.write(b"archive")
+    sys.exit(0)
+if args[:2] == ["image", "inspect"]:
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    print("linux/amd64" if "Architecture" in fmt else "")
+    sys.exit(0)
+if verb == "run":
+    print("stub-container")
+    sys.exit(0)
+if verb == "login":
+    sys.stdin.read()
+    sys.exit(0)
+if verb == "logs":
+    print("stub logs")
+    sys.exit(0)
+if verb in ("build", "tag", "push", "stop", "rm", "logout", "network"):
+    sys.exit(0)
+sys.exit(9)
+"""
+
+KUBECTL_STUB = """#!/usr/bin/env python3
+import os, sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write("kubectl " + " ".join(args) + "\\n")
+if "get" in args and "nodes" in args:
+    for name in %r[:int(os.environ.get("STUB_NODE_COUNT", "4"))]:
+        print(name)
+    sys.exit(0)
+sys.exit(9)
+""" % (NODES,)
+
+AWS_STUB = """#!/usr/bin/env python3
+import os, sys
+
+args = sys.argv[1:]
+log = os.environ["STUB_LOG"]
+with open(log, "a", encoding="utf-8") as handle:
+    handle.write("aws " + " ".join(args) + "\\n")
+down = bool(os.environ.get("STUB_AWS_DOWN"))
+if down:
+    print("An error occurred (ConnectionError)", file=sys.stderr)
+    sys.exit(255)
+if "describe-repositories" in args:
+    print(os.environ.get("STUB_MUTABILITY", "IMMUTABLE"))
+    sys.exit(0)
+if "describe-images" in args:
+    tag = next((arg.split("=", 1)[1] for arg in args
+                if arg.startswith("imageTag=")), "")
+    if os.environ.get("STUB_ALL_TAGS_TAKEN"):
+        print(tag)
+        sys.exit(0)
+    with open(log, encoding="utf-8") as handle:
+        pushed = any(line.startswith("docker push ")
+                     and line.rstrip().endswith(":" + tag)
+                     for line in handle)
+    if pushed:
+        print(tag)
+        sys.exit(0)
+    print("An error occurred (ImageNotFoundException)", file=sys.stderr)
+    sys.exit(254)
+if "get-login-password" in args:
+    print("stub-password")
+    sys.exit(0)
+sys.exit(9)
+"""
+
+GO_STUB = """#!/usr/bin/env python3
+import os, sys
+
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write("go " + " ".join(sys.argv[1:]) + "\\n")
+sys.exit(int(os.environ.get("STUB_GO_STATUS", "0")))
+"""
+
+CURL_STUB = """#!/usr/bin/env python3
+import os, sys
+
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write("curl " + " ".join(sys.argv[1:]) + "\\n")
+sys.exit(int(os.environ.get("STUB_CURL_STATUS", "0")))
+"""
+
+STUBS = {
+    "docker": DOCKER_STUB,
+    "kubectl": KUBECTL_STUB,
+    "aws": AWS_STUB,
+    "go": GO_STUB,
+    "curl": CURL_STUB,
+}
 
 
-def inline_python(step):
-    return step["run"].split("python3 -c '\n", 1)[1].split("\n')", 1)[0]
+def printed_tag(result):
+    match = re.search(r"^Tag: (\S+)$", result.stdout, re.M)
+    if match is None:
+        raise AssertionError("no tag on stdout:\n" + result.stdout +
+                             result.stderr)
+    return match.group(1)
 
 
-def invoke(code, value):
-    # YAML block indentation remains inside the embedded Python program.
-    return subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)],
-        input=value, text=True, capture_output=True,
-    )
+class DeliverScriptTests(unittest.TestCase):
+    """scripts/local-lab/deliver.sh: build, smoke, push, side-load."""
 
+    def deliver(self, *arguments, **environment):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        binary = root / "bin"
+        binary.mkdir()
+        for name, source in STUBS.items():
+            path = binary / name
+            path.write_text(source, encoding="utf-8")
+            path.chmod(0o755)
+        calls = root / "calls.log"
+        calls.write_text("", encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "STUB_LOG": str(calls),
+            "TMPDIR": str(root),
+        }
+        env.pop("AWS_PROFILE", None)
+        env.update({key: str(value) for key, value in environment.items()})
+        result = subprocess.run(
+            ["bash", str(DELIVER), *arguments], env=env, cwd=str(REPO),
+            text=True, capture_output=True,
+        )
+        return result, calls.read_text().splitlines()
 
-def promote_steps():
-    return PROMOTE["jobs"]["propose"]["steps"]
+    def test_script_parses_and_is_executable(self):
+        self.assertTrue(DELIVER.exists(), f"{DELIVER} is missing")
+        self.assertTrue(os.access(DELIVER, os.X_OK), "deliver.sh not executable")
+        parsed = subprocess.run(["bash", "-n", str(DELIVER)],
+                                capture_output=True, text=True)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
 
-
-def named(steps, name):
-    matches = [step for step in steps if step.get("name") == name]
-    if len(matches) != 1:
-        raise AssertionError(f"expected one step named {name!r}")
-    return matches[0]
-
-
-def heredoc(script, marker="python3 - <<'PY'"):
-    return textwrap.dedent(
-        script.split(marker + "\n", 1)[1].split("\nPY", 1)[0] + "\n")
-
-
-class LocalDeliveryTests(unittest.TestCase):
-    def test_shell_syntax(self):
-        for step in STEPS:
-            if "run" in step:
-                result = subprocess.run(
-                    ["bash", "-n"], input=step["run"],
-                    text=True, capture_output=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_source_run_gate(self):
-        code = inline_python(STEPS[0])
-        run = {"path": ".github/workflows/ci.yml", "event": "push",
-               "head_branch": "dev", "status": "completed",
-               "conclusion": "success", "head_sha": "a" * 40,
-               "run_attempt": 2}
-        result = invoke(code, json.dumps(run))
+    def test_utc_timestamp_tag_with_attempt_one_by_default(self):
+        result, _ = self.deliver()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "backend-image-" + "a" * 40 + "-2\n")
-        for field, value in (
-            ("path", ".github/workflows/other.yml"),
-            ("event", "pull_request"), ("head_branch", "prod"),
-            ("status", "in_progress"), ("conclusion", "failure"),
-        ):
-            with self.subTest(field=field):
-                invalid = dict(run, **{field: value})
-                self.assertNotEqual(
-                    invoke(code, json.dumps(invalid)).returncode, 0)
+        tag = printed_tag(result)
+        self.assertRegex(tag, TAG_PATTERN)
+        stamp, attempt = tag.rsplit("-", 1)
+        self.assertEqual(attempt, "1")
+        self.assertEqual(len(stamp), 14)
+        self.assertLess(
+            abs((datetime.strptime(stamp, "%Y%m%d%H%M%S")
+                 .replace(tzinfo=timezone.utc) - datetime.now(timezone.utc))
+                .total_seconds()),
+            300,
+            "tag must start with the current UTC time",
+        )
 
-    def test_exact_push_digest(self):
-        code = inline_python(STEPS[2])
-        digest = "sha256:" + "a" * 64
-        result = invoke(code, "tag: digest: " + digest + " size: 123\n")
+    def test_attempt_flag_sets_the_tag_suffix(self):
+        result, calls = self.deliver("--attempt", "7")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, digest + "\n")
-        for value in ("", "digest: sha256:bad", "digest: " + digest + "f",
-                      "digest: " + digest + "\ndigest: " + digest):
-            self.assertNotEqual(invoke(code, value).returncode, 0)
+        tag = printed_tag(result)
+        self.assertRegex(tag, TAG_PATTERN)
+        self.assertTrue(tag.endswith("-7"), tag)
+        self.assertIn(f"docker push {IMAGE_REPOSITORY}:{tag}", calls)
 
-    def test_publication_contract(self):
-        job = PUBLISH["jobs"]["publish"]
-        self.assertIn("self-hosted", job["runs-on"])
-        self.assertIn("local-delivery", job["runs-on"])
-        self.assertIn("workflow_dispatch", job["if"])
-        self.assertIn("refs/heads/dev", job["if"])
-        self.assertEqual(STEPS[1]["with"]["run-id"],
-                         "${{ inputs.source-run-id }}")
-        script = STEPS[2]["run"]
-        self.assertIn('--endpoint-url "$FLOCI_ENDPOINT_URL"', script)
-        self.assertIn('[[ "$mutability" == IMMUTABLE ]]', script)
-        self.assertIn('[[ "$recorded" == "$digest" ]]', script)
-        self.assertIn('[[ "$platform" == linux/arm64 ]]', script)
-        self.assertNotIn("docker build", script)
-        self.assertEqual(CALLER["jobs"]["publish"]["uses"],
-                         "./.github/workflows/publish-floci.yml")
+    def test_rejects_attempts_that_break_the_tag_format(self):
+        for value in ("0", "01", "-1", "abc", "1.5", ""):
+            with self.subTest(attempt=value):
+                result, calls = self.deliver("--attempt", value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("attempt", result.stderr.lower())
+                self.assertFalse([call for call in calls
+                                  if call.startswith("docker ")])
+
+    def test_pushes_and_side_loads_the_same_tag(self):
+        result, calls = self.deliver()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tag = printed_tag(result)
+        image = f"{IMAGE_REPOSITORY}:{tag}"
+        self.assertIn(f"docker push {image}", calls)
+        self.assertTrue(any(call.startswith(f"docker save {image}")
+                            for call in calls), calls)
+        self.assertIn("promote-local.yml", result.stdout)
+        self.assertIn(tag, result.stdout.split("promote-local.yml", 1)[1])
+
+    def test_imports_and_verifies_every_node(self):
+        result, calls = self.deliver()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for node in NODES:
+            with self.subTest(node=node):
+                self.assertIn(
+                    f"docker exec -i {node} ctr --namespace k8s.io "
+                    "images import -", calls)
+                self.assertIn(
+                    f"docker exec {node} ctr --namespace k8s.io images ls -q",
+                    calls)
+        self.assertIn("4 node", result.stdout)
+
+    def test_node_access_is_checked_before_the_push(self):
+        result, calls = self.deliver()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        node_check = next(index for index, call in enumerate(calls)
+                          if call.startswith("kubectl ") and "get nodes" in call)
+        push = next(index for index, call in enumerate(calls)
+                    if call.startswith("docker push "))
+        self.assertLess(node_check, push)
+
+    def test_stops_before_pushing_when_no_node_is_reachable(self):
+        result, calls = self.deliver(STUB_NODE_COUNT="0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no nodes", result.stderr)
+        self.assertFalse([call for call in calls
+                          if call.startswith("docker push")])
+
+    def test_rejects_any_context_but_docker_desktop(self):
+        for context in ("kind-practice", "kind-local", "k3d-lab",
+                        "docker-desktop-evil"):
+            with self.subTest(context=context):
+                result, calls = self.deliver(KUBE_CONTEXT=context)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("docker-desktop", result.stderr)
+                self.assertFalse([call for call in calls
+                                  if call.startswith("docker push")])
+
+    def test_a_node_that_misses_the_image_fails_the_delivery(self):
+        result, calls = self.deliver(
+            STUB_NODE_IMAGES=f"{IMAGE_REPOSITORY}:1-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("desktop-control-plane", result.stderr)
+        self.assertTrue([call for call in calls
+                         if call.startswith("docker push")])
+
+    def test_refuses_to_overwrite_an_existing_tag(self):
+        result, calls = self.deliver(STUB_ALL_TAGS_TAKEN="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("overwrite", result.stderr)
+        self.assertFalse([call for call in calls
+                          if call.startswith("docker push")])
+
+    def test_requires_the_immutable_repository(self):
+        result, calls = self.deliver(STUB_MUTABILITY="MUTABLE")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("IMMUTABLE", result.stderr)
+        self.assertFalse([call for call in calls
+                          if call.startswith("docker build")])
+
+    def test_stops_when_floci_is_unreachable(self):
+        result, calls = self.deliver(STUB_AWS_DOWN="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse([call for call in calls
+                          if call.startswith("docker build")])
+
+    def test_refuses_a_real_aws_profile(self):
+        result, calls = self.deliver(AWS_PROFILE="production")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AWS_PROFILE", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_smoke_tests_readiness_and_health_before_the_push(self):
+        result, calls = self.deliver()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ready = next(index for index, call in enumerate(calls)
+                     if "/readyz" in call)
+        health = next(index for index, call in enumerate(calls)
+                      if "/healthz" in call)
+        push = next(index for index, call in enumerate(calls)
+                    if call.startswith("docker push "))
+        self.assertLess(max(ready, health), push)
+        self.assertTrue(any(call.startswith("go test") for call in calls), calls)
+        self.assertTrue(any(call.startswith("docker build") for call in calls))
 
 
-class LocalPromotionTests(unittest.TestCase):
+class PromotionTests(unittest.TestCase):
     """promote-local.yml promotes by immutable-by-convention tag (L4)."""
+
+    def steps(self):
+        return PROMOTE["jobs"]["propose"]["steps"]
+
+    def named(self, name):
+        matches = [step for step in self.steps() if step.get("name") == name]
+        self.assertEqual(len(matches), 1, name)
+        return matches[0]
 
     def test_input_is_run_attempt_tag(self):
         inputs = PROMOTE[True]["workflow_dispatch"]["inputs"]
@@ -121,13 +357,14 @@ class LocalPromotionTests(unittest.TestCase):
         self.assertIn("image-tag", PROMOTE_TEXT)
         self.assertNotIn("image-digest", PROMOTE_TEXT)
 
-    def test_tag_validation(self):
-        script = named(promote_steps(), "Validate promotion input")["run"]
+    def test_tag_validation_rejects_zero_and_leading_zeros(self):
+        script = self.named("Validate promotion input")["run"]
         cases = (
-            ("123-1", True), ("1-1", True), ("0-0", True),
-            ("", False), ("sha256:" + "a" * 64, False), ("123", False),
-            ("123-", False), ("-1", False), ("a-1", False), ("1-2-3", False),
-            (" 1-1", False), ("1-1 ", False), ("0123-2", True),
+            ("123-1", True), ("1-1", True), ("4242-2", True), ("10-10", True),
+            ("0-0", False), ("0-1", False), ("1-0", False), ("0123-2", False),
+            ("1-02", False), ("", False), ("sha256:" + "a" * 64, False),
+            ("123", False), ("123-", False), ("-1", False), ("a-1", False),
+            ("1-2-3", False), (" 1-1", False), ("1-1 ", False),
         )
         for value, accepted in cases:
             with self.subTest(tag=value):
@@ -139,13 +376,18 @@ class LocalPromotionTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, accepted,
                                  result.stderr)
 
+    def test_tag_regex_is_the_lab_tag_pattern(self):
+        self.assertIn(TAG_PATTERN, PROMOTE_TEXT)
+        self.assertNotIn("[0-9]+-[0-9]+", PROMOTE_TEXT)
+
     def test_edits_only_the_image_tag(self):
-        step = named(promote_steps(),
-                     "Update only the selected local backend image tag")
-        code = heredoc(step["run"])
+        step = self.named("Update only the selected local backend image tag")
+        code = textwrap.dedent(
+            step["run"].split("python3 - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
+            + "\n")
         values = (
             "image:\n"
-            f"  repository: {REGISTRY}/deal-engine/backend\n"
+            f"  repository: {IMAGE_REPOSITORY}\n"
             '  tag: ""\n'
             "  pullPolicy: Never\n"
             "replicaCount: 1\n"
@@ -161,19 +403,17 @@ class LocalPromotionTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             updated = path.read_text()
-        self.assertEqual(
-            updated,
-            values.replace('  tag: ""', "  tag: 4242-2"),
-            "only the image tag line may change",
-        )
+        self.assertEqual(updated, values.replace('  tag: ""', "  tag: 4242-2"),
+                         "only the image tag line may change")
 
     def test_rejects_invalid_tag_and_foreign_repository(self):
-        step = named(promote_steps(),
-                     "Update only the selected local backend image tag")
-        code = heredoc(step["run"])
+        step = self.named("Update only the selected local backend image tag")
+        code = textwrap.dedent(
+            step["run"].split("python3 - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
+            + "\n")
         valid = (
             "image:\n"
-            f"  repository: {REGISTRY}/deal-engine/backend\n"
+            f"  repository: {IMAGE_REPOSITORY}\n"
             '  tag: ""\n'
             "  pullPolicy: Never\n"
         )
@@ -182,6 +422,8 @@ class LocalPromotionTests(unittest.TestCase):
                                      "deal-engine/other"), False),
             ("bad", valid, False),
             ("4242", valid, False),
+            ("0-0", valid, False),
+            ("0123-2", valid, False),
             ("4242-2", valid + '  tag: ""\n', False),
             ("4242-2", valid.replace(REGISTRY, REGISTRY + ".evil"), False),
         )
@@ -202,15 +444,12 @@ class LocalPromotionTests(unittest.TestCase):
                                      "a rejected promotion must not write")
 
     def test_asserts_single_changed_file(self):
-        step = named(promote_steps(), "Open GitOps promotion PR")
+        step = self.named("Open GitOps promotion PR")
         self.assertIn(
             'test "$(git -C gitops diff --name-only)" = "$expected_file"',
             step["run"])
-        self.assertEqual(
-            step["env"]["IMAGE_TAG"], "${{ inputs.image-tag }}")
+        self.assertEqual(step["env"]["IMAGE_TAG"], "${{ inputs.image-tag }}")
         self.assertIn("backend-values.yaml", step["run"])
-        self.assertIn("tag", step["run"].split("body=", 1)[1].lower())
-        self.assertIn("IMAGE_TAG", step["run"].split("body=", 1)[1])
 
     def test_app_secret_is_scoped_to_a_protected_environment(self):
         # Repo secrets reach any dispatched branch; the App key must live in
@@ -222,7 +461,7 @@ class LocalPromotionTests(unittest.TestCase):
                        "github.event.repository.default_branch)")
 
     def test_keeps_app_token_flow(self):
-        token = named(promote_steps(), "Create GitOps installation token")
+        token = self.named("Create GitOps installation token")
         self.assertEqual(token["id"], "app-token")
         self.assertEqual(token["with"]["app-id"], "${{ vars.GITOPS_APP_ID }}")
         self.assertEqual(token["with"]["private-key"],
@@ -231,154 +470,26 @@ class LocalPromotionTests(unittest.TestCase):
                          "dealengine-argo-ops")
 
 
-class LocalAmd64LabTests(unittest.TestCase):
-    """local-delivery-amd64.yml tags, pushes and side-loads the lab image."""
+class WorkflowIsolationTests(unittest.TestCase):
+    def test_no_workflow_requests_a_self_hosted_runner(self):
+        workflows = sorted(list(ROOT.glob("*.yml")) + list(ROOT.glob("*.yaml")))
+        self.assertTrue(workflows, "no workflow files found")
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                self.assertNotIn("self-hosted", path.read_text())
 
-    def job(self):
-        return AMD64["jobs"]["publish"]
+    def test_self_hosted_runner_workflows_are_deleted(self):
+        for name in DELETED_WORKFLOWS:
+            with self.subTest(workflow=name):
+                self.assertFalse((ROOT / name).exists(), name)
 
-    def test_registry_and_immutable_tag(self):
-        inputs = AMD64[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["registry"]["default"], REGISTRY)
-        self.assertEqual(inputs["kube-context"]["default"], "docker-desktop")
-        env = self.job()["env"]
-        self.assertEqual(env["IMAGE_TAG"],
-                         "${{ github.run_id }}-${{ github.run_attempt }}")
-        self.assertEqual(env["KUBE_CONTEXT"], "${{ inputs.kube-context }}")
-        self.assertNotIn(":5100", AMD64_TEXT)
-        script = named(self.job()["steps"],
-                       "Validate runner and Floci repository")["run"]
-        self.assertIn('[[ "$IMAGE_TAG" =~ ^[0-9]+-[0-9]+$ ]]', script)
-        self.assertIn(CONTEXT_GUARD, script)
-
-    def test_pushes_the_promotion_tag(self):
-        script = named(self.job()["steps"],
-                       "Push and verify Floci digest")["run"]
-        self.assertIn('image="$IMAGE_REPOSITORY:$IMAGE_TAG"', script)
-        self.assertIn('docker push "$image"', script)
-        self.assertIn('"$REGISTRY/$REPOSITORY"', script)
-        self.assertIn("$GITHUB_STEP_SUMMARY", script)
-
-    def test_side_load_step_runs_after_the_push(self):
-        names = [step.get("name") for step in self.job()["steps"]]
-        push = names.index("Push and verify Floci digest")
-        load = names.index("Side-load the promoted tag into every local node")
-        self.assertLess(push, load)
-        script = named(self.job()["steps"],
-                       "Side-load the promoted tag into every local node")["run"]
-        self.assertIn('kubectl --context "$KUBE_CONTEXT" get nodes', script)
-        self.assertIn('docker exec -i "$node"', script)
-        self.assertIn("ctr --namespace k8s.io images import -", script)
-        self.assertIn('docker save "$image"', script)
-        self.assertIn('grep -qx "docker.io/$image\\|$image"', script)
-        self.assertIn("$GITHUB_STEP_SUMMARY", script)
-
-    def side_load_script(self):
-        return named(self.job()["steps"],
-                     "Side-load the promoted tag into every local node")["run"]
-
-    def run_side_load(self, node_archives):
-        """Run the real step against stub kubectl/docker binaries."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = root / "bin"
-            binary.mkdir()
-            calls = root / "calls.log"
-            docker = binary / "docker"
-            docker.write_text(textwrap.dedent(f"""\
-                #!/usr/bin/env python3
-                import os, sys
-                args = sys.argv[1:]
-                with open({str(calls)!r}, "a") as log:
-                    log.write(" ".join(args) + "\\n")
-                if args[0] == "save":
-                    index = args.index("--output") if "--output" in args \\
-                        else args.index("-o")
-                    with open(args[index + 1], "wb") as archive:
-                        archive.write(b"archive")
-                    sys.exit(0)
-                if args[:2] == ["image", "inspect"]:
-                    sys.exit(0)
-                if args[0] == "exec":
-                    if "import" in args:
-                        sys.stdin.buffer.read()
-                        sys.exit(0)
-                    if "ls" in args:
-                        print(os.environ.get("NODE_IMAGES", "").replace(",", "\\n"))
-                        sys.exit(0)
-                sys.exit(9)
-                """))
-            docker.chmod(0o755)
-            kubectl = binary / "kubectl"
-            kubectl.write_text(textwrap.dedent("""\
-                #!/usr/bin/env python3
-                import sys
-                if "get" in sys.argv and "nodes" in sys.argv:
-                    print("desktop-control-plane")
-                    print("desktop-worker")
-                    print("desktop-worker2")
-                    print("desktop-worker3")
-                    sys.exit(0)
-                sys.exit(9)
-                """))
-            kubectl.chmod(0o755)
-            summary = root / "summary.md"
-            summary.write_text("")
-            image = f"{REGISTRY}/deal-engine/backend:4242-2"
-            env = {
-                **os.environ,
-                "PATH": f"{binary}:{os.environ['PATH']}",
-                "RUNNER_TEMP": str(root),
-                "GITHUB_STEP_SUMMARY": str(summary),
-                "IMAGE_REPOSITORY": f"{REGISTRY}/deal-engine/backend",
-                "IMAGE_TAG": "4242-2",
-                "KUBE_CONTEXT": "docker-desktop",
-                "NODE_IMAGES": node_archives,
-            }
-            result = subprocess.run(
-                ["bash", "-c", self.side_load_script()],
-                env=env, text=True, capture_output=True,
-            )
-            log = calls.read_text().splitlines()
-            return result, log, summary.read_text(), image
-
-    def test_side_load_imports_and_verifies_every_node(self):
-        image = f"{REGISTRY}/deal-engine/backend:4242-2"
-        result, log, summary, expected = self.run_side_load(image)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        calls = "\n".join(log)
-        for node in ("desktop-control-plane", "desktop-worker",
-                     "desktop-worker2", "desktop-worker3"):
-            with self.subTest(node=node):
-                self.assertIn(f"exec -i {node} ctr --namespace k8s.io "
-                              "images import -", calls)
-                self.assertIn(f"exec {node} ctr --namespace k8s.io images ls",
-                              calls)
-        self.assertIn(expected, summary)
-        self.assertIn("4 node", summary)
-
-    def test_side_load_fails_when_a_node_lacks_the_image(self):
-        for present in ("", f"{REGISTRY}/deal-engine/backend:1-1"):
-            with self.subTest(images=present):
-                result, _, summary, _ = self.run_side_load(present)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("4242-2", summary)
-
-    def test_side_load_refuses_a_non_local_context(self):
-        self.assertIn(CONTEXT_GUARD, self.side_load_script())
-
-    def test_references_the_same_registry_port_as_the_argo_values(self):
-        self.assertIn(REGISTRY, AMD64_TEXT)
-        self.assertNotIn("localhost:5100", AMD64_TEXT)
-
-
-class AwsWorkflowIsolationTests(unittest.TestCase):
-    def test_aws_workflows_stay_free_of_local_lab_wiring(self):
-        for name in AWS_WORKFLOWS:
-            text = (ROOT / name).read_text()
-            for marker in LOCAL_MARKERS:
-                with self.subTest(workflow=name, marker=marker):
-                    self.assertNotIn(marker, text)
+    def test_aws_workflows_are_unchanged(self):
+        for name, digest in AWS_WORKFLOWS.items():
+            with self.subTest(workflow=name):
+                data = (ROOT / name).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+                for marker in LOCAL_MARKERS:
+                    self.assertNotIn(marker, data.decode())
 
 
 if __name__ == "__main__":

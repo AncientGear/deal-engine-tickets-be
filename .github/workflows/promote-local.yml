@@ -32,7 +32,8 @@ jobs:
           IMAGE_TAG: ${{ inputs.image-tag }}
         run: |
           set -euo pipefail
-          [[ "$IMAGE_TAG" =~ ^[0-9]+-[0-9]+$ ]]
+          # Same pattern the local script enforces: <UTC yyyymmddHHMMSS>-<n>.
+          [[ "$IMAGE_TAG" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
 
       - name: Create GitOps installation token
         id: app-token
@@ -74,7 +75,7 @@ jobs:
           path = Path(os.environ["VALUES_FILE"])
           tag = os.environ["IMAGE_TAG"]
           text = path.read_text(encoding="utf-8")
-          if not re.fullmatch(r"[0-9]+-[0-9]+", tag):
+          if not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", tag):
               raise SystemExit("invalid image tag")
           repository = (
               "repository: 000000000000.dkr.ecr.us-east-2.localhost:4566/"
@@ -82,7 +83,7 @@ jobs:
           )
           if text.count(repository) != 1:
               raise SystemExit("unexpected image repository")
-          tag_pattern = r"(?:\"\"|[0-9]+-[0-9]+)"
+          tag_pattern = r"(?:\"\"|[1-9][0-9]*-[1-9][0-9]*)"
           matches = list(re.finditer(
               r"(?m)^  tag: " + tag_pattern + r"$", text
           ))

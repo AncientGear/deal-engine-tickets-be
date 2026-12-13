@@ -212,6 +212,15 @@ class LocalPromotionTests(unittest.TestCase):
         self.assertIn("tag", step["run"].split("body=", 1)[1].lower())
         self.assertIn("IMAGE_TAG", step["run"].split("body=", 1)[1])
 
+    def test_app_secret_is_scoped_to_a_protected_environment(self):
+        # Repo secrets reach any dispatched branch; the App key must live in
+        # an environment whose deployment branch policy admits only dev.
+        job = PROMOTE["jobs"]["propose"]
+        self.assertEqual(job["environment"], "gitops-promotion")
+        self.assertEqual(
+            job["if"], "github.ref == format('refs/heads/{0}', "
+                       "github.event.repository.default_branch)")
+
     def test_keeps_app_token_flow(self):
         token = named(promote_steps(), "Create GitOps installation token")
         self.assertEqual(token["id"], "app-token")

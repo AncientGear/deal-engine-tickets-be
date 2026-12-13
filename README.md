@@ -129,7 +129,8 @@ must allow deployments only from `dev`. A repository secret is readable by any
 workflow dispatched from any branch, including a branch that edits
 `promote-local.yml`; an environment secret with a deployment branch policy is
 released only for an allowed ref, so a feature branch cannot mint the App
-token. The job's `if: github.ref == ...default_branch` guard is defense in
+token. The job's `if: github.ref == 'refs/heads/dev'` guard names the same
+single branch as the environment policy and is defense in
 depth only, because the branch that edits the workflow also edits the guard.
 `GITOPS_APP_ID` stays a repository variable.
 

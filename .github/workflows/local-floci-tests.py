@@ -456,9 +456,10 @@ class PromotionTests(unittest.TestCase):
         # an environment whose deployment branch policy admits only dev.
         job = PROMOTE["jobs"]["propose"]
         self.assertEqual(job["environment"], "gitops-promotion")
-        self.assertEqual(
-            job["if"], "github.ref == format('refs/heads/{0}', "
-                       "github.event.repository.default_branch)")
+        # The guard must name the same single branch the environment admits
+        # (deployment branch policy: dev), not a second source of truth.
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/dev'")
+        self.assertIn("--ref dev", (REPO / "README.md").read_text())
 
     def test_keeps_app_token_flow(self):
         token = self.named("Create GitOps installation token")

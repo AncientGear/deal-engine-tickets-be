@@ -67,6 +67,46 @@ Local tests simulate GitHub and validate file mutation; they do not prove
 live permissions or deployment readiness. Rollback follows the manual
 GitOps PR procedure documented in the GitOps chart README.
 
+## Local lab delivery (docker-desktop amd64)
+
+The Docker Desktop laboratory runs its own manual workflows and never uses
+AWS credentials. Its self-hosted runner is registered with the labels
+`self-hosted`, `linux` and `local-delivery` on the same machine as Docker
+Desktop and Floci. Floci ECR at `http://localhost:4566` stays the registry of
+record, and its immutable repositories are `deal-engine/backend` and
+`deal-engine/frontend`.
+
+`Local backend amd64 delivery` (`local-delivery-amd64.yml`, dispatched on
+`dev`) builds with `--platform linux/amd64`, runs the Go tests and a smoke
+test against PostgreSQL, pushes the image to Floci, side-loads it into every
+node of the `docker-desktop` context and verifies its presence in each node.
+The input `registry` defaults to
+`000000000000.dkr.ecr.us-east-2.localhost:4566` and `kube-context` to
+`docker-desktop`.
+
+The published tag is `<run_id>-<run_attempt>`, not a digest: side-loading an
+image into the kind nodes rewrites its manifest digest, so a digest cannot
+identify the image the cluster runs. The charts pin `imagePullPolicy: Never`,
+which means a node that misses the side-load fails with `ErrImageNeverPull`
+instead of pulling from Floci. `scripts/local-lab/load-image.sh` in the GitOps
+repository performs the same side-load by hand.
+
+`Propose local GitOps promotion` (`promote-local.yml`) accepts that tag,
+validated against `^[0-9]+-[0-9]+$`, and edits only `image.tag` in
+`environments/local/<env>/backend-values.yaml`. It keeps the repository
+assertion, the "only that file changed" assertion and the GitHub App token
+flow. Promote the same tag `dev` → `staging` → `prod`; never rebuild or retag
+for a later environment.
+
+The separate ARM64 artifact path (`local-delivery.yml` calling
+`publish-floci.yml`) is unchanged and still publishes and selects a manifest
+digest.
+
+The laboratory workflows need these GitHub settings: repository variables
+`GITOPS_APP_ID`, and for the ARM64 path `FLOCI_ENDPOINT_URL`, `FLOCI_REGISTRY`,
+`FLOCI_REPOSITORY`, `FLOCI_REGION`; repository secrets `GITOPS_APP_PRIVATE_KEY`,
+and for the ARM64 path `FLOCI_ACCESS_KEY_ID`, `FLOCI_SECRET_ACCESS_KEY`.
+
 ## Local GitOps tooling checks
 
 Requires Python 3 and PyYAML 6.0.3. Run from this repository:
@@ -74,5 +114,9 @@ Requires Python 3 and PyYAML 6.0.3. Run from this repository:
     python3 scripts/tests/test_select_image_digest.py -v
     python3 scripts/tests/test_update_dev_digest.py -v
     python3 scripts/tests/test_propose_dev.py -v
+    python3 .github/workflows/local-floci-tests.py -v
 
 These tests do not access AWS or GitHub and do not modify live GitOps files.
+They also assert that the local lab stays inside the local workflows: the AWS
+workflows never reference Floci, the `docker-desktop` context or the
+`local-delivery` runner label.

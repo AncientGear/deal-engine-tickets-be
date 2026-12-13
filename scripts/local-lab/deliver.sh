@@ -184,8 +184,10 @@ docker save "$IMAGE" --output "$archive" >/dev/null
 for node in "${nodes[@]}"; do
   docker exec -i "$node" \
     ctr --namespace k8s.io images import - <"$archive" >/dev/null
-  docker exec "$node" ctr --namespace k8s.io images ls -q |
-    grep -qx "docker.io/$IMAGE\|$IMAGE" ||
+  # Capture first: piping into grep -q under pipefail can turn ctr's
+  # SIGPIPE (reader closed after the match) into a false failure.
+  listing="$(docker exec "$node" ctr --namespace k8s.io images ls -q)"
+  grep -qxF -e "docker.io/$IMAGE" -e "$IMAGE" <<<"$listing" ||
     die "node $node did not import $IMAGE"
   printf '  %s: %s\n' "$node" "$IMAGE"
 done

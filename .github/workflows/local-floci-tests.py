@@ -65,7 +65,14 @@ if verb == "exec":
         with open(log, encoding="utf-8") as handle:
             tagged = [line.split()[-1] for line in handle
                       if line.startswith("docker tag ")]
-        print("\\n".join(tagged[-1:]))
+        try:
+            print("\\n".join(tagged[-1:]), flush=True)
+            # Real ctr keeps writing after the match; a reader that stops
+            # early makes it die of SIGPIPE.
+            for index in range(int(os.environ.get("STUB_LS_PADDING", "0"))):
+                print(f"docker.io/library/filler:{index}", flush=True)
+        except BrokenPipeError:
+            sys.exit(141)
         sys.exit(0)
     sys.exit(0)
 if verb == "save":
@@ -264,6 +271,12 @@ class DeliverScriptTests(unittest.TestCase):
                     f"docker exec {node} ctr --namespace k8s.io images ls -q",
                     calls)
         self.assertIn("4 node", result.stdout)
+
+    def test_verification_survives_a_long_image_listing(self):
+        # grep -q exits on the first match; under pipefail the writer's
+        # SIGPIPE must not turn a found image into a failed delivery.
+        result, _ = self.deliver(STUB_LS_PADDING="20000")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_node_access_is_checked_before_the_push(self):
         result, calls = self.deliver()
